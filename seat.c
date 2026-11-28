@@ -4113,6 +4113,16 @@ GetXButton (int detail)
     case Button3:
       return BTN_RIGHT;
 
+      /* The two side buttons.  X11 and libinput map BTN_SIDE and
+	 BTN_EXTRA to buttons 8 and 9; Chromium's Wayland backend turns
+	 those into EF_BACK_MOUSE_BUTTON and EF_FORWARD_MOUSE_BUTTON.  */
+
+    case 8:
+      return BTN_SIDE;
+
+    case 9:
+      return BTN_EXTRA;
+
     default:
       return -1;
     }

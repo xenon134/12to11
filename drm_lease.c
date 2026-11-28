@@ -1446,6 +1446,16 @@ HandleSingleProvider (ProviderOutputTree *tree, int index,
 
       device = AddProvider (provider);
 
+      if (!device)
+	{
+	  /* The provider disappeared (for example, a display was
+	     disconnected), so DRI3 open failed.  Skip it; the output
+	     indices for the remaining providers are unaffected.  */
+	  DebugPrint ("failed to add provider for provider %lu",
+		      provider);
+	  return;
+	}
+
       /* Add all the outputs.  */
       for (i = 0; i < tree->nconnectors[index]; ++i)
 	{
@@ -1481,7 +1491,7 @@ HandleSingleProvider (ProviderOutputTree *tree, int index,
       while (connector != &device->outputs)
 	{
 	  if (connector->flags & IsRemoved)
-	    continue;
+	    goto next;
 
 	  for (i = 0; i < tree->nconnectors[index]; ++i)
 	    {

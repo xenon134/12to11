@@ -120,28 +120,44 @@ ApplyEnvironment (const char *name, int *variable)
 }
 
 static void
-FreeSingleOutputResource (void *data)
+DetachSingleOutputResource (void *data)
 {
   struct wl_resource *resource;
 
-  /* Set this to NULL so HandleResourceDestroy doesn't try to mutate
-     the list inside XLListFree.  */
+  /* The client still owns this wl_output object and may send
+     wl_output.release after it receives the global_remove event.
+     Detach it from the Output that is about to be freed, but keep the
+     resource itself alive so that the release request remains valid.
+     It is destroyed by HandleRelease, or when the client disconnects.  */
 
   resource = data;
   wl_resource_set_user_data (resource, NULL);
-  wl_resource_destroy (resource);
 }
 
 static void
 FreeOutput (Output *output)
 {
-  /* Free all resources.  */
-  XLListFree (output->resources, FreeSingleOutputResource);
+  /* Tell clients that the output is gone before destroying anything
+     else.  wl_global_remove makes libwayland emit
+     wl_registry.global_remove to every client.  It must be sent before
+     any delete_id for the client's wl_output object; otherwise clients
+     that still hold a pointer to the proxy can use or destroy it after
+     it has been freed, and clients that release it receive an invalid
+     object error.  */
+
+  if (output->global)
+    wl_global_remove (output->global);
+
+  /* Detach the resources from the Output and free the list nodes.  Do
+     not destroy the resources themselves: clients are allowed to send
+     wl_output.release for them until they disconnect.  */
+
+  XLListFree (output->resources, DetachSingleOutputResource);
 
   /* Free all modes.  */
   XLListFree (output->modes, XLFree);
 
-  /* Free the global if it exists.  */
+  /* Free the global if it exists.  It was already removed above.  */
   if (output->global)
     wl_global_destroy (output->global);
 

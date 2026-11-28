@@ -23,8 +23,104 @@ along with 12to11.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #include <time.h>
 #include <locale.h>
+#include <signal.h>
+#include <unistd.h>
+#include <execinfo.h>
 
 #include "compositor.h"
+
+/* Temporary crash handler: print a backtrace to stderr (which is
+   redirected to 12to11.log by run-brave-wayland.sh) before dying, so
+   that crashes on display hotplug can be diagnosed without gdb.
+
+   Termination signals (SIGTERM, SIGINT and SIGHUP) are logged as
+   well, because a process killed by a service manager or a session
+   teardown otherwise disappears without leaving any trace and looks
+   exactly like a crash.  */
+
+static void
+PrintCrashBacktrace (int signal)
+{
+  void *buffer[64];
+  int count;
+
+  static const char header[]
+    = "\n*** 12to11 crashed, backtrace follows ***\n";
+  static const char footer[]
+    = "*** end backtrace ***\n";
+
+  write (STDERR_FILENO, header, sizeof header - 1);
+
+  count = backtrace (buffer, 64);
+  backtrace_symbols_fd (buffer, count, STDERR_FILENO);
+
+  write (STDERR_FILENO, footer, sizeof footer - 1);
+  _exit (128 + signal);
+}
+
+static void
+PrintTermination (int signal)
+{
+  char digits[8];
+  int count, i, original;
+
+  static const char prefix[]
+    = "\n*** 12to11 terminated by signal ";
+
+  /* stdio is not async-signal-safe, so format the number by hand.  */
+  original = signal;
+  count = 0;
+
+  do
+    {
+      digits[count++] = '0' + signal % 10;
+      signal /= 10;
+    }
+  while (signal > 0);
+
+  write (STDERR_FILENO, prefix, sizeof prefix - 1);
+
+  /* The digits were collected in reverse order.  */
+  for (i = count - 1; i >= 0; --i)
+    write (STDERR_FILENO, &digits[i], 1);
+
+  write (STDERR_FILENO, " ***\n", 5);
+  _exit (128 + original);
+}
+
+static void
+InstallCrashHandler (void)
+{
+  struct sigaction action;
+  stack_t stack;
+  static char alternate_stack[64 * 1024];
+
+  /* Give the handlers an alternate stack, so that a fault caused by
+     stack exhaustion can still be reported.  */
+  stack.ss_sp = alternate_stack;
+  stack.ss_size = sizeof alternate_stack;
+  stack.ss_flags = 0;
+  sigaltstack (&stack, NULL);
+
+  memset (&action, 0, sizeof action);
+  action.sa_handler = PrintCrashBacktrace;
+  sigemptyset (&action.sa_mask);
+  action.sa_flags = SA_RESETHAND | SA_ONSTACK;
+
+  sigaction (SIGSEGV, &action, NULL);
+  sigaction (SIGABRT, &action, NULL);
+  sigaction (SIGBUS, &action, NULL);
+  sigaction (SIGFPE, &action, NULL);
+  sigaction (SIGILL, &action, NULL);
+
+  /* Termination signals do not produce a core dump, but knowing that
+     they were received distinguishes a kill from a crash.  */
+  action.sa_handler = PrintTermination;
+
+  sigaction (SIGTERM, &action, NULL);
+  sigaction (SIGINT, &action, NULL);
+  sigaction (SIGHUP, &action, NULL);
+}
 
 
 /* Globals.  */
@@ -280,6 +376,7 @@ XLMain (int argc, char **argv)
 int
 main (int argc, char **argv)
 {
+  InstallCrashHandler ();
   XLMain (argc, argv);
   return 0;
 }

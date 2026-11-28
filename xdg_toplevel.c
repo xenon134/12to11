@@ -203,6 +203,15 @@ struct _XdgToplevel
   int width01, height01, width10, height10;
   int width00, height00, width11, height11;
 
+  /* Frame extents (in window coordinates) from the last stable
+     non-fullscreen geometry update.  When the subcompositor still
+     contains an old buffer (for example, the fullscreen buffer just
+     after leaving fullscreen), the usual geometry delta is invalid;
+     these are used instead.  */
+  int last_extents_left, last_extents_right;
+  int last_extents_top, last_extents_bottom;
+  Bool have_last_extents;
+
   /* Minimum size of this toplevel.  */
   int min_width, min_height;
 
@@ -428,13 +437,73 @@ SendDecorationConfigure1 (XdgToplevel *toplevel)
 }
 
 /* Temporary, env-gated logging for the fullscreen geometry bug.  */
+
+static void
+DebugFullscreenTimestamp (char *buffer, size_t size)
+{
+  struct timespec real, mono;
+
+  clock_gettime (CLOCK_REALTIME, &real);
+  clock_gettime (CLOCK_MONOTONIC, &mono);
+
+  snprintf (buffer, size, "%02ld:%02ld:%02ld.%03ld/%ld.%03ld",
+	    (long) ((real.tv_sec / 3600) % 24),
+	    (long) ((real.tv_sec / 60) % 60),
+	    (long) (real.tv_sec % 60),
+	    (long) (real.tv_nsec / 1000000),
+	    (long) mono.tv_sec, (long) (mono.tv_nsec / 1000000));
+}
+
+static void
+DebugFullscreenGtkExtents (XdgToplevel *toplevel, Window window,
+			   long *extents, Bool *present)
+{
+  Atom actual_type;
+  int actual_format;
+  unsigned long nitems, bytes_after;
+  unsigned char *data;
+  long *values;
+
+  *present = False;
+  extents[0] = extents[1] = extents[2] = extents[3] = 0;
+
+  if (!window)
+    return;
+
+  data = NULL;
+  if (XGetWindowProperty (compositor.display, window, _GTK_FRAME_EXTENTS,
+			  0, 4, False, XA_CARDINAL, &actual_type,
+			  &actual_format, &nitems, &bytes_after,
+			  &data) != Success)
+    return;
+
+  if (data && actual_type == XA_CARDINAL && actual_format == 32
+      && nitems == 4)
+    {
+      values = (long *) data;
+      extents[0] = values[0];
+      extents[1] = values[1];
+      extents[2] = values[2];
+      extents[3] = values[3];
+      *present = True;
+    }
+
+  if (data)
+    XFree (data);
+}
+
 static void
 DebugFullscreenToplevel (XdgToplevel *toplevel, const char *where,
 			 int width, int height)
 {
   Subcompositor *subcompositor;
-  struct timespec now;
+  char timestamp[64];
+  Window window, child;
+  int root_x, root_y;
+  long extents[4];
+  Bool extents_present;
   int min_x, min_y, max_x, max_y, sub_width, sub_height;
+  int geometry_x, geometry_y, geometry_width, geometry_height;
 
   if (!getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
     return;
@@ -442,6 +511,23 @@ DebugFullscreenToplevel (XdgToplevel *toplevel, const char *where,
   subcompositor = NULL;
   min_x = min_y = max_x = max_y = 0;
   sub_width = sub_height = 0;
+  geometry_x = geometry_y = geometry_width = geometry_height = 0;
+  window = 0;
+  root_x = root_y = 0;
+  extents_present = False;
+
+  if (toplevel->role)
+    window = XLWindowFromXdgRole (toplevel->role);
+
+  if (window)
+    {
+      child = None;
+      XTranslateCoordinates (compositor.display, window,
+			     DefaultRootWindow (compositor.display),
+			     0, 0, &root_x, &root_y, &child);
+      DebugFullscreenGtkExtents (toplevel, window, extents,
+				 &extents_present);
+    }
 
   if (toplevel->role && toplevel->role->surface
       && toplevel->role->surface->view)
@@ -458,20 +544,37 @@ DebugFullscreenToplevel (XdgToplevel *toplevel, const char *where,
 	}
     }
 
-  clock_gettime (CLOCK_MONOTONIC, &now);
+  if (toplevel->role && toplevel->role->surface)
+    XLXdgRoleGetCurrentGeometry (toplevel->role, &geometry_x, &geometry_y,
+				 &geometry_width, &geometry_height);
+
+  DebugFullscreenTimestamp (timestamp, sizeof timestamp);
   fprintf (stderr,
-	   "[fs] %ld.%03ld %s toplevel=%p win=%lu state=%s%s "
+	   "[fs] %s %s toplevel=%p win=%lu mapped=%d state=%s%s "
+	   "max_before=%d retries=%d flags=0x%x "
 	   "size=%dx%d configure=%d,%d send=%dx%d sub=%dx%d "
-	   "bounds=%d,%d..%d,%d\n",
-	   (long) now.tv_sec, now.tv_nsec / 1000000, where,
-	   (void *) toplevel,
-	   (unsigned long) (toplevel->role
-			    ? XLWindowFromXdgRole (toplevel->role) : 0),
+	   "bounds=%d,%d..%d,%d geom=%d,%d %dx%d "
+	   "gtk=%s%ld,%ld,%ld,%ld root=%d,%d "
+	   "rec=00:%dx%d 01:%dx%d 10:%dx%d 11:%dx%d\n",
+	   timestamp, where, (void *) toplevel,
+	   (unsigned long) window,
+	   !!(toplevel->state & StateIsMapped),
 	   toplevel->toplevel_state.fullscreen ? "fullscreen" : "",
 	   toplevel->toplevel_state.maximized ? "maximized" : "",
+	   toplevel->maximized_before_fullscreen,
+	   toplevel->restore_maximized_retries,
+	   (unsigned int) toplevel->state,
 	   toplevel->width, toplevel->height, toplevel->configure_width,
 	   toplevel->configure_height, width, height, sub_width,
-	   sub_height, min_x, min_y, max_x, max_y);
+	   sub_height, min_x, min_y, max_x, max_y,
+	   geometry_x, geometry_y, geometry_width, geometry_height,
+	   extents_present ? "" : "none ",
+	   extents[0], extents[1], extents[2], extents[3],
+	   root_x, root_y,
+	   toplevel->width00, toplevel->height00,
+	   toplevel->width01, toplevel->height01,
+	   toplevel->width10, toplevel->height10,
+	   toplevel->width11, toplevel->height11);
 }
 
 static void
@@ -532,14 +635,65 @@ static void
 CalcWindowSize (XdgToplevel *toplevel, int width, int height,
 		int *new_width, int *new_height)
 {
-  if (toplevel->toplevel_state.fullscreen)
+  int surface_width, surface_height;
+
+  /* WIDTH and HEIGHT are in window coordinates.  */
+
+  if (toplevel->toplevel_state.fullscreen
+      || toplevel->toplevel_state.maximized)
     {
-      *new_width = width;
-      *new_height = height;
+      /* A fullscreen or maximized window has no client-side
+	 decoration shadows, and must fill the entire X window.  */
+      TruncateScaleToSurface (toplevel->role->surface, width, height,
+			      new_width, new_height);
       return;
     }
 
-  XLXdgRoleCalcNewWindowSize (toplevel->role, width, height,
+  if (toplevel->have_last_extents)
+    {
+      Subcompositor *subcompositor;
+      int sub_width, sub_height;
+
+      /* If the subcompositor does not match the requested window
+	 size, it is stale: for example, it still contains the
+	 fullscreen buffer just after leaving fullscreen.  The geometry
+	 delta used by XLXdgRoleCalcNewWindowSize would then be
+	 computed from invalid data, so subtract the frame extents
+	 remembered from the last stable geometry instead.  */
+      subcompositor
+	= ViewGetSubcompositor (toplevel->role->surface->view);
+
+      if (subcompositor)
+	{
+	  sub_width = SubcompositorWidth (subcompositor);
+	  sub_height = SubcompositorHeight (subcompositor);
+
+	  if (abs (sub_width - width) > 2
+	      || abs (sub_height - height) > 2)
+	    {
+	      width -= toplevel->last_extents_left
+		+ toplevel->last_extents_right;
+	      height -= toplevel->last_extents_top
+		+ toplevel->last_extents_bottom;
+
+	      if (width < 1)
+		width = 1;
+
+	      if (height < 1)
+		height = 1;
+
+	      TruncateScaleToSurface (toplevel->role->surface,
+				      width, height,
+				      new_width, new_height);
+	      return;
+	    }
+	}
+    }
+
+  TruncateScaleToSurface (toplevel->role->surface, width, height,
+			  &surface_width, &surface_height);
+
+  XLXdgRoleCalcNewWindowSize (toplevel->role, surface_width, surface_height,
 			      new_width, new_height);
 }
 
@@ -571,12 +725,6 @@ NoteConfigureTime (Timer *timer, void *data, struct timespec time)
 	  effective_width = toplevel->width;
 	  effective_height = toplevel->height;
 	}
-
-      /* toplevel->role->surface should not be NULL here, as the timer
-	 is cancelled upon role detachment.  */
-      TruncateScaleToSurface (toplevel->role->surface,
-			      effective_width, effective_height,
-			      &effective_width, &effective_height);
 
       /* Compute the geometry for the configure event based on the
 	 current size of the toplevel.  */
@@ -673,12 +821,8 @@ CurrentWindowGeometry (XdgToplevel *toplevel,
   /* Calculate the current window geometry for sending a configure
      event.  */
 
-  TruncateScaleToSurface (toplevel->role->surface,
-			  toplevel->width,
-			  toplevel->height,
-			  width, height);
-
-  CalcWindowSize (toplevel, *width, *height, width, height);
+  CalcWindowSize (toplevel, toplevel->width, toplevel->height,
+		  width, height);
 }
 
 static void
@@ -753,9 +897,26 @@ RecordStateSize (XdgToplevel *toplevel)
       toplevel->width11 = width;
       toplevel->height11 = height;
     }
+
+  if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+    {
+      char timestamp[64];
+
+      DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+      fprintf (stderr,
+	       "[fs] %s record-state toplevel=%p a=%d b=%d input=%dx%d "
+	       "rec=00:%dx%d 01:%dx%d 10:%dx%d 11:%dx%d\n",
+	       timestamp, (void *) toplevel, a, b, width, height,
+	       toplevel->width00, toplevel->height00,
+	       toplevel->width01, toplevel->height01,
+	       toplevel->width10, toplevel->height10,
+	       toplevel->width11, toplevel->height11);
+    }
 }
 
 static void SetWmState (XdgToplevel *, Atom, Atom, How);
+
+static void ApplyGtkFrameExtents (XdgToplevel *, int, int, int, int);
 
 /* Restoring the maximized state immediately after removing fullscreen
    is unreliable: some window managers ignore the maximize request
@@ -792,6 +953,10 @@ RestoreMaximizedTime (Timer *timer, void *data, struct timespec time)
 	fprintf (stderr, "[fs] retry-restore-maximized toplevel=%p\n",
 		 (void *) toplevel);
 
+      /* A maximized window has no shadows; clear the extents before
+	 the maximize request so the window manager does not add the
+	 shadow margins to the work area.  */
+      ApplyGtkFrameExtents (toplevel, 0, 0, 0, 0);
       SetWmState (toplevel, _NET_WM_STATE_MAXIMIZED_HORZ,
 		  _NET_WM_STATE_MAXIMIZED_VERT, Add);
     }
@@ -868,6 +1033,35 @@ HandleWmStateChange (XdgToplevel *toplevel)
 	state->maximized = True;
     }
 
+  if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+    {
+      char timestamp[64];
+      char *atom_name;
+
+      DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+      fprintf (stderr,
+	       "[fs] %s wm-state-atoms toplevel=%p win=%lu count=%d "
+	       "old=%s%s new=%s%s max_before=%d retries=%d:",
+	       timestamp, (void *) toplevel, (unsigned long) window,
+	       (int) actual_size,
+	       old.fullscreen ? "fullscreen" : "",
+	       old.maximized ? "maximized" : "",
+	       state->fullscreen ? "fullscreen" : "",
+	       state->maximized ? "maximized" : "",
+	       toplevel->maximized_before_fullscreen,
+	       toplevel->restore_maximized_retries);
+
+      for (i = 0; i < actual_size; ++i)
+	{
+	  atom_name = XGetAtomName (compositor.display, states[i]);
+	  fprintf (stderr, " %s", atom_name ? atom_name : "?");
+	  if (atom_name)
+	    XFree (atom_name);
+	}
+
+      fprintf (stderr, "\n");
+    }
+
   /* Some window managers clear the maximized state when leaving
      fullscreen.  Restore it if the window was maximized before it
      became fullscreen.  */
@@ -878,6 +1072,17 @@ HandleWmStateChange (XdgToplevel *toplevel)
     {
       toplevel->maximized_before_fullscreen = False;
 
+      if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+	{
+	  char timestamp[64];
+
+	  DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+	  fprintf (stderr,
+		   "[fs] %s restore-maximized-confirmed toplevel=%p "
+		   "retries=%d\n", timestamp, (void *) toplevel,
+		   toplevel->restore_maximized_retries);
+	}
+
       if (toplevel->restore_maximized_timer)
 	{
 	  RemoveTimer (toplevel->restore_maximized_timer);
@@ -885,10 +1090,29 @@ HandleWmStateChange (XdgToplevel *toplevel)
 	}
     }
 
-  if (!old.fullscreen && state->fullscreen && old.maximized)
-    toplevel->maximized_before_fullscreen = True;
+  if (!old.fullscreen && state->fullscreen)
+    {
+      /* Entering fullscreen: any pending restore is obsolete.  */
+      if (old.maximized)
+	toplevel->maximized_before_fullscreen = True;
+
+      if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+	{
+	  char timestamp[64];
+
+	  DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+	  fprintf (stderr,
+		   "[fs] %s enter-fullscreen-from-maximized toplevel=%p\n",
+		   timestamp, (void *) toplevel);
+	}
+    }
   else if (old.fullscreen && !state->fullscreen)
     {
+      /* Leaving fullscreen.  The configure event that restores the
+	 window still describes the frame size, while the
+	 subcompositor contains the fullscreen buffer.  CalcWindowSize
+	 detects that the subcompositor is stale and subtracts the
+	 frame extents remembered from the last stable geometry.  */
       if (toplevel->maximized_before_fullscreen && !state->maximized)
 	{
 	  if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
@@ -1040,6 +1264,26 @@ ApplyGtkFrameExtents (XdgToplevel *toplevel, int x, int y,
 {
   long cardinals[4];
   Window window;
+  Subcompositor *subcompositor;
+  int sub_width, sub_height;
+
+  /* _GTK_FRAME_EXTENTS is an unsigned property.  A negative value is
+     interpreted by the window manager as an enormous extent, which
+     can shrink or enlarge the window unpredictably.  Clamp negative
+     values, which can occur while the subcompositor is catching up
+     with a state change.  */
+
+  if (x < 0)
+    x = 0;
+
+  if (x2 < 0)
+    x2 = 0;
+
+  if (y < 0)
+    y = 0;
+
+  if (y2 < 0)
+    y2 = 0;
 
   cardinals[0] = x;
   cardinals[1] = x2;
@@ -1047,6 +1291,38 @@ ApplyGtkFrameExtents (XdgToplevel *toplevel, int x, int y,
   cardinals[3] = y2;
 
   window = XLWindowFromXdgRole (toplevel->role);
+
+  if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+    {
+      char timestamp[64];
+
+      subcompositor = NULL;
+      sub_width = sub_height = 0;
+
+      if (toplevel->role->surface && toplevel->role->surface->view)
+	{
+	  subcompositor
+	    = ViewGetSubcompositor (toplevel->role->surface->view);
+
+	  if (subcompositor)
+	    {
+	      sub_width = SubcompositorWidth (subcompositor);
+	      sub_height = SubcompositorHeight (subcompositor);
+	    }
+	}
+
+      DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+      fprintf (stderr,
+	       "[fs] %s apply-gtk-frame-extents toplevel=%p win=%lu "
+	       "left=%d right=%d top=%d bottom=%d state=%s%s "
+	       "size=%dx%d sub=%dx%d\n",
+	       timestamp, (void *) toplevel, (unsigned long) window,
+	       x, x2, y, y2,
+	       toplevel->toplevel_state.fullscreen ? "fullscreen" : "",
+	       toplevel->toplevel_state.maximized ? "maximized" : "",
+	       toplevel->width, toplevel->height,
+	       sub_width, sub_height);
+    }
 
   XChangeProperty (compositor.display, window,
 		   _GTK_FRAME_EXTENTS, XA_CARDINAL,
@@ -1058,15 +1334,19 @@ static void
 HandleWindowGeometryChange (XdgToplevel *toplevel)
 {
   XSizeHints *hints;
-  int width, height, dx, dy, x, y;
+  int width, height, dx, dy, x, y, right, bottom;
   Subcompositor *subcompositor;
   View *view;
 
   if (!toplevel->role || !toplevel->role->surface)
     return;
 
-  /* A fullscreen window has no client-side decoration shadows.  */
-  if (toplevel->toplevel_state.fullscreen)
+  /* A fullscreen or maximized window has no client-side decoration
+     shadows.  Applying the remembered shadow extents here would make
+     the window manager place the frame at a negative root position
+     (the content is at 0,0 in the maximized buffer).  */
+  if (toplevel->toplevel_state.fullscreen
+      || toplevel->toplevel_state.maximized)
     {
       ApplyGtkFrameExtents (toplevel, 0, 0, 0, 0);
       return;
@@ -1077,6 +1357,7 @@ HandleWindowGeometryChange (XdgToplevel *toplevel)
 
   XLXdgRoleGetCurrentGeometry (toplevel->role, &x, &y,
 			       &width, &height);
+
   TruncateScaleToWindow (toplevel->role->surface, width, height,
 			 &width, &height);
   TruncateSurfaceToWindow (toplevel->role->surface, x, y, &x, &y);
@@ -1086,7 +1367,59 @@ HandleWindowGeometryChange (XdgToplevel *toplevel)
   dx = SubcompositorWidth (subcompositor) - width;
   dy = SubcompositorHeight (subcompositor) - height;
 
-  ApplyGtkFrameExtents (toplevel, x, y, dx - x, dy - y);
+  /* A negative delta means that the subcompositor is still catching
+     up with the new window size.  Such a delta cannot be expressed as
+     frame extents, so clamp it to zero.  */
+  if (dx < 0)
+    dx = 0;
+
+  if (dy < 0)
+    dy = 0;
+
+  right = dx - x;
+  bottom = dy - y;
+
+  if (right < 0)
+    right = 0;
+
+  if (bottom < 0)
+    bottom = 0;
+
+  /* The deltas above are only meaningful when the subcompositor is
+     fresh.  Besides matching the window, the window geometry must fit
+     inside it; otherwise the subcompositor still contains an older,
+     smaller buffer (for example, the maximized buffer just after
+     unmaximizing) and the delta is garbage.  */
+  if (abs (SubcompositorWidth (subcompositor) - toplevel->width) <= 2
+      && abs (SubcompositorHeight (subcompositor) - toplevel->height) <= 2
+      && width <= SubcompositorWidth (subcompositor) + 2
+      && height <= SubcompositorHeight (subcompositor) + 2)
+    {
+      ApplyGtkFrameExtents (toplevel, x, y, right, bottom);
+
+      /* Remember the frame extents, so that a configure event
+	 restoring the window from fullscreen can be translated into a
+	 client size even while the subcompositor still contains the
+	 fullscreen buffer.  */
+      toplevel->last_extents_left = x;
+      toplevel->last_extents_right = right;
+      toplevel->last_extents_top = y;
+      toplevel->last_extents_bottom = bottom;
+      toplevel->have_last_extents = True;
+    }
+  else if (toplevel->have_last_extents)
+    {
+      dx = toplevel->last_extents_left + toplevel->last_extents_right;
+      dy = toplevel->last_extents_top + toplevel->last_extents_bottom;
+
+      ApplyGtkFrameExtents (toplevel,
+			    toplevel->last_extents_left,
+			    toplevel->last_extents_top,
+			    toplevel->last_extents_right,
+			    toplevel->last_extents_bottom);
+    }
+  else
+    ApplyGtkFrameExtents (toplevel, x, y, right, bottom);
 
   hints = &toplevel->size_hints;
 
@@ -1430,15 +1763,21 @@ Map (XdgToplevel *toplevel)
      determine exactly what is going on.  */
 
   if (toplevel->state & StateMaximizeOnMap)
-    SetWmState (toplevel, _NET_WM_STATE_MAXIMIZED_HORZ,
-		_NET_WM_STATE_MAXIMIZED_VERT, Add);
+    {
+      ApplyGtkFrameExtents (toplevel, 0, 0, 0, 0);
+      SetWmState (toplevel, _NET_WM_STATE_MAXIMIZED_HORZ,
+		  _NET_WM_STATE_MAXIMIZED_VERT, Add);
+    }
   else if (toplevel->state & StateUnmaximizeOnMap)
     SetWmState (toplevel, _NET_WM_STATE_MAXIMIZED_HORZ,
 		_NET_WM_STATE_MAXIMIZED_VERT, Remove);
 
   if (toplevel->state & StateFullscreenOnMap)
-    SetWmState (toplevel, _NET_WM_STATE_FULLSCREEN, None,
-		Add);
+    {
+      ApplyGtkFrameExtents (toplevel, 0, 0, 0, 0);
+      SetWmState (toplevel, _NET_WM_STATE_FULLSCREEN, None,
+		  Add);
+    }
   else if (toplevel->state & StateUnfullscreenOnMap)
     SetWmState (toplevel, _NET_WM_STATE_FULLSCREEN, None,
 		Remove);
@@ -1681,8 +2020,12 @@ PostResize1 (XdgToplevel *toplevel, int west_motion, int north_motion,
 static Bool
 RestoreStateTo (XdgToplevel *toplevel, int width, int height)
 {
+  Bool result;
+
+  result = False;
+
   if (width == toplevel->width11 && height == toplevel->height11)
-    return False;
+    goto out;
 
   if (width == toplevel->width00 && height == toplevel->height00)
     {
@@ -1690,40 +2033,87 @@ RestoreStateTo (XdgToplevel *toplevel, int width, int height)
       toplevel->toplevel_state.fullscreen = False;
       toplevel->toplevel_state.maximized = False;
 
-      return True;
+      result = True;
+      goto out;
     }
 
   if (width == toplevel->width10 && height == toplevel->height10)
     {
       if (width == toplevel->width01 && height == toplevel->height01)
 	/* Ambiguous, punt.  */
-	return False;
+	goto out;
 
       /* Fullscreen, not maximized.  Clear any maximized flag that was
 	 set.  */
       toplevel->toplevel_state.maximized = False;
-      return True;
+      result = True;
+      goto out;
     }
 
   if (width == toplevel->width01 && height == toplevel->height01)
     {
       if (width == toplevel->width01 && height == toplevel->height01)
 	/* Ambiguous, punt.  */
-	return False;
+	goto out;
 
       /* Maximized, but not fullscreen.  Clear any fullscreen flag
 	 that was set.  */
       toplevel->toplevel_state.fullscreen = False;
-      return True;
+      result = True;
+      goto out;
     }
 
-  return False;
+ out:
+  if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+    {
+      char timestamp[64];
+
+      DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+      fprintf (stderr,
+	       "[fs] %s restore-state-to toplevel=%p input=%dx%d result=%d "
+	       "rec=00:%dx%d 01:%dx%d 10:%dx%d 11:%dx%d state=%s%s\n",
+	       timestamp, (void *) toplevel, width, height, result,
+	       toplevel->width00, toplevel->height00,
+	       toplevel->width01, toplevel->height01,
+	       toplevel->width10, toplevel->height10,
+	       toplevel->width11, toplevel->height11,
+	       toplevel->toplevel_state.fullscreen ? "fullscreen" : "",
+	       toplevel->toplevel_state.maximized ? "maximized" : "");
+    }
+
+  return result;
 }
 
 static Bool
 HandleConfigureEvent (XdgToplevel *toplevel, XEvent *event)
 {
-  int width, height, configure_width, configure_height;
+  int width, height;
+
+  if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+    {
+      char timestamp[64];
+
+      DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+      fprintf (stderr,
+	       "[fs] %s configure-event-in toplevel=%p win=%lu "
+	       "send_event=%d event_win=%lu x=%d y=%d w=%d h=%d "
+	       "border=%d above=%lu override=%d "
+	       "toplevel=%dx%d configure=%d,%d state=%s%s\n",
+	       timestamp, (void *) toplevel,
+	       (unsigned long) (toplevel->role
+				? XLWindowFromXdgRole (toplevel->role) : 0),
+	       event->xconfigure.send_event,
+	       (unsigned long) event->xconfigure.window,
+	       event->xconfigure.x, event->xconfigure.y,
+	       event->xconfigure.width, event->xconfigure.height,
+	       event->xconfigure.border_width,
+	       (unsigned long) event->xconfigure.above,
+	       event->xconfigure.override_redirect,
+	       toplevel->width, toplevel->height,
+	       toplevel->configure_width, toplevel->configure_height,
+	       toplevel->toplevel_state.fullscreen ? "fullscreen" : "",
+	       toplevel->toplevel_state.maximized ? "maximized" : "");
+    }
 
   if (event->xconfigure.send_event)
     /* Handle only synthetic events, since that's what the
@@ -1735,6 +2125,11 @@ HandleConfigureEvent (XdgToplevel *toplevel, XEvent *event)
   if (event->xconfigure.width == toplevel->width
       && event->xconfigure.height == toplevel->height)
     {
+      if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+	DebugFullscreenToplevel (toplevel, "configure-same",
+				 event->xconfigure.width,
+				 event->xconfigure.height);
+
       if (!toplevel->configuration_timer)
 	/* No configure event will be generated in the future.
 	   Unfreeze the frame clock.  */
@@ -1764,17 +2159,9 @@ HandleConfigureEvent (XdgToplevel *toplevel, XEvent *event)
 
   if (!MaybePostDelayedConfigure (toplevel, StatePendingConfigureSize))
     {
-      /* Scale the configure event width and height to the
-	 surface.  */
-      TruncateScaleToSurface (toplevel->role->surface,
-			      event->xconfigure.width,
-			      event->xconfigure.height,
-			      &configure_width,
-			      &configure_height);
-
       /* Calculate the new window size.  */
-      CalcWindowSize (toplevel, configure_width, configure_height,
-		      &width, &height);
+      CalcWindowSize (toplevel, event->xconfigure.width,
+		      event->xconfigure.height, &width, &height);
 
       SendConfigure (toplevel, width, height);
     }
@@ -1785,6 +2172,10 @@ HandleConfigureEvent (XdgToplevel *toplevel, XEvent *event)
   toplevel->configure_height = toplevel->height;
 
   RecordStateSize (toplevel);
+
+  DebugFullscreenToplevel (toplevel, "configure-after",
+			   event->xconfigure.width,
+			   event->xconfigure.height);
 
   return True;
 }
@@ -1875,6 +2266,7 @@ NoteWindowPreResize (Role *role, XdgRoleImplementation *impl,
 		     int width, int height)
 {
   int gwidth, gheight, dx, dy, x, y;
+  int left, top, right, bottom;
   XdgToplevel *toplevel;
 
   toplevel = ToplevelFromRoleImpl (impl);
@@ -1882,8 +2274,10 @@ NoteWindowPreResize (Role *role, XdgRoleImplementation *impl,
   if (!toplevel->role || !toplevel->role->surface)
     return;
 
-  /* A fullscreen window has no client-side decoration shadows.  */
-  if (toplevel->toplevel_state.fullscreen)
+  /* A fullscreen or maximized window has no client-side decoration
+     shadows.  */
+  if (toplevel->toplevel_state.fullscreen
+      || toplevel->toplevel_state.maximized)
     {
       ApplyGtkFrameExtents (toplevel, 0, 0, 0, 0);
       return;
@@ -1903,7 +2297,41 @@ NoteWindowPreResize (Role *role, XdgRoleImplementation *impl,
   dx = width - gwidth;
   dy = height - gheight;
 
-  ApplyGtkFrameExtents (toplevel, x, y, dx - x, dy - y);
+  /* Prefer the extents remembered from the last stable geometry.
+     Computing them from WIDTH/HEIGHT and the current content size is
+     only meaningful when the content is not about to change size; on
+     a large resize (for example, when the output bounds change) the
+     difference is nonsense and makes the window manager resize the
+     frame erratically.  */
+  if (toplevel->have_last_extents)
+    {
+      left = toplevel->last_extents_left;
+      top = toplevel->last_extents_top;
+      right = toplevel->last_extents_right;
+      bottom = toplevel->last_extents_bottom;
+    }
+  else
+    {
+      left = x;
+      top = y;
+      right = dx - x;
+      bottom = dy - y;
+    }
+
+  if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+    {
+      char timestamp[64];
+
+      DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+      fprintf (stderr,
+	       "[fs] %s pre-resize toplevel=%p request=%dx%d "
+	       "geom=%d,%d %dx%d extents=%d,%d,%d,%d%s\n",
+	       timestamp, (void *) toplevel, width, height,
+	       x, y, gwidth, gheight, left, top, right, bottom,
+	       toplevel->have_last_extents ? " (remembered)" : "");
+    }
+
+  ApplyGtkFrameExtents (toplevel, left, top, right, bottom);
 }
 
 static void
@@ -1941,6 +2369,21 @@ NoteWindowResized (Role *role, XdgRoleImplementation *impl,
 	XLXdgRoleReconstrain (toplevel->role, &event);
 
       RecordStateSize (toplevel);
+
+      if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+	{
+	  char timestamp[64];
+
+	  DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+	  fprintf (stderr,
+		   "[fs] %s resized-event toplevel=%p send_event=%d "
+		   "event_win=%lu w=%d h=%d toplevel=%dx%d\n",
+		   timestamp, (void *) toplevel,
+		   event.xconfigure.send_event,
+		   (unsigned long) event.xconfigure.window,
+		   event.xconfigure.width, event.xconfigure.height,
+		   toplevel->width, toplevel->height);
+	}
     }
 }
 
@@ -2370,9 +2813,53 @@ static void
 SetWmState (XdgToplevel *toplevel, Atom what, Atom what1, How how)
 {
   XEvent event;
+  char *what_name, *what1_name;
+  char timestamp[64];
+  Subcompositor *subcompositor;
+  int sub_width, sub_height;
 
   if (!toplevel->role)
     return;
+
+  subcompositor = NULL;
+  sub_width = sub_height = 0;
+
+  if (toplevel->role->surface && toplevel->role->surface->view)
+    {
+      subcompositor
+	= ViewGetSubcompositor (toplevel->role->surface->view);
+
+      if (subcompositor)
+	{
+	  sub_width = SubcompositorWidth (subcompositor);
+	  sub_height = SubcompositorHeight (subcompositor);
+	}
+    }
+
+  if (getenv ("TWELVE_TO_ELEVEN_DEBUG_FULLSCREEN"))
+    {
+      what_name = XGetAtomName (compositor.display, what);
+      what1_name = what1 ? XGetAtomName (compositor.display, what1) : NULL;
+      DebugFullscreenTimestamp (timestamp, sizeof timestamp);
+      fprintf (stderr,
+	       "[fs] %s set-wm-state toplevel=%p win=%lu how=%d "
+	       "what=%s(%lu) what1=%s(%lu) mapped=%d state=%s%s "
+	       "max_before=%d size=%dx%d sub=%dx%d\n",
+	       timestamp, (void *) toplevel,
+	       (unsigned long) XLWindowFromXdgRole (toplevel->role),
+	       (int) how, what_name ? what_name : "?", (unsigned long) what,
+	       what1_name ? what1_name : "none", (unsigned long) what1,
+	       !!(toplevel->state & StateIsMapped),
+	       toplevel->toplevel_state.fullscreen ? "fullscreen" : "",
+	       toplevel->toplevel_state.maximized ? "maximized" : "",
+	       toplevel->maximized_before_fullscreen,
+	       toplevel->width, toplevel->height,
+	       sub_width, sub_height);
+      if (what_name)
+	XFree (what_name);
+      if (what1_name)
+	XFree (what1_name);
+    }
 
   memset (&event, 0, sizeof event);
 
@@ -2400,11 +2887,17 @@ SetMaximized (struct wl_client *client, struct wl_resource *resource)
 
   toplevel = wl_resource_get_user_data (resource);
 
+  DebugFullscreenToplevel (toplevel, "set-maximized-in",
+			   toplevel->width, toplevel->height);
+
   if (toplevel->toplevel_state.maximized)
     {
       /* The toplevel is already maximized to the best of our
 	 knowledge.  Simply send an empty configure event to the
 	 client.  */
+      DebugFullscreenToplevel (toplevel, "set-maximized-already",
+			       toplevel->width, toplevel->height);
+
       if (!toplevel->configuration_timer)
 	SendConfigure (toplevel, 0, 0);
 
@@ -2412,8 +2905,15 @@ SetMaximized (struct wl_client *client, struct wl_resource *resource)
     }
 
   if (toplevel->state & StateIsMapped)
-    SetWmState (toplevel, _NET_WM_STATE_MAXIMIZED_HORZ,
-		_NET_WM_STATE_MAXIMIZED_VERT, Add);
+    {
+      /* A maximized window has no shadows.  Clear the extents before
+	 asking the window manager to maximize, so that it does not add
+	 the shadow margins to the work area (which would make the
+	 window larger than the screen and shift it off the left edge).  */
+      ApplyGtkFrameExtents (toplevel, 0, 0, 0, 0);
+      SetWmState (toplevel, _NET_WM_STATE_MAXIMIZED_HORZ,
+		  _NET_WM_STATE_MAXIMIZED_VERT, Add);
+    }
   else
     {
       /* If the toplevel is withdrawn, set a flag.  Then, maximize it
@@ -2421,6 +2921,9 @@ SetMaximized (struct wl_client *client, struct wl_resource *resource)
       toplevel->state &= ~StateUnmaximizeOnMap;
       toplevel->state |= StateMaximizeOnMap;
     }
+
+  DebugFullscreenToplevel (toplevel, "set-maximized-out",
+			   toplevel->width, toplevel->height);
 }
 
 static void
@@ -2429,6 +2932,9 @@ UnsetMaximized (struct wl_client *client, struct wl_resource *resource)
   XdgToplevel *toplevel;
 
   toplevel = wl_resource_get_user_data (resource);
+
+  DebugFullscreenToplevel (toplevel, "unset-maximized-in",
+			   toplevel->width, toplevel->height);
 
   if (!toplevel->toplevel_state.maximized)
     {
@@ -2441,6 +2947,9 @@ UnsetMaximized (struct wl_client *client, struct wl_resource *resource)
          confused if any configure event arrives before the initial
          commit, and fails to ack the initial commit before it commits
          the xdg surface itself.  */
+      DebugFullscreenToplevel (toplevel, "unset-maximized-already",
+			       toplevel->width, toplevel->height);
+
       if (!toplevel->configuration_timer
 	  && !(toplevel->state & StateWaitingForInitialConfigure))
 	SendConfigure (toplevel, 0, 0);
@@ -2456,6 +2965,9 @@ UnsetMaximized (struct wl_client *client, struct wl_resource *resource)
       toplevel->state &= ~StateMaximizeOnMap;
       toplevel->state |= StateUnmaximizeOnMap;
     }
+
+  DebugFullscreenToplevel (toplevel, "unset-maximized-out",
+			   toplevel->width, toplevel->height);
 }
 
 static void
@@ -2486,6 +2998,11 @@ SetFullscreen (struct wl_client *client, struct wl_resource *resource,
     {
       toplevel->maximized_before_fullscreen
 	= toplevel->toplevel_state.maximized;
+
+      /* A fullscreen window has no client-side decoration shadows;
+	 clear the extents before asking the window manager to go
+	 fullscreen.  */
+      ApplyGtkFrameExtents (toplevel, 0, 0, 0, 0);
       SetWmState (toplevel, _NET_WM_STATE_FULLSCREEN, None, Add);
     }
   else
